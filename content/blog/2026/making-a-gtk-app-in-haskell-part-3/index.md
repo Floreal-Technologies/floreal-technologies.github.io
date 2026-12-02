@@ -317,7 +317,9 @@ Let's now implement selective re-rendering for our task rows.
 Since indiscriminately re-painting those widgets gets us back at the top of the list,
 we want to keep finer track of them in the widgets, and we will diff them by hand.
 
-This technique is not very different from virtual DOMs in the web frontend world.
+In the web frontend world, this technique is called keyed list
+reconciliation. The key of each row is the `TodoId`. Unlike a virtual DOM, we
+do not compare two trees of widgets: we compare the old model with the new one.
 
 ### Row
 
@@ -620,6 +622,10 @@ The model side is small. A predicate, a message, and a case in `update`:
 +    in model {todos = Map.map (\todo -> todo {done = value}) model.todos}
 ```
 
+`ToggleAll` ignores the filter. Under "Active", it also changes the tasks
+that the filter hides, because `allDone` looks at all the tasks. This is a
+choice: the button acts on the list, not on the view of it.
+
 ### Picking which type of button
 
 The obvious widget is a Check Button: checked when all tasks are done, with
@@ -713,3 +719,4 @@ toggle-all.
 [Part 2]: /blog/2026/making-a-gtk-app-in-haskell-part-2/
 [`ActionRow`]: https://gnome.pages.gitlab.gnome.org/libadwaita/doc/1.10/class.ActionRow.html
 [`CheckButton`]: https://docs.gtk.org/gtk4/class.CheckButton.html
+[GTK source]: https://gitlab.gnome.org/GNOME/gtk/-/blob/main/gtk/gtkwidget.c
