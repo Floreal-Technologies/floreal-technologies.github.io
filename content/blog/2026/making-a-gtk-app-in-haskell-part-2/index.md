@@ -316,11 +316,13 @@ Adw.toggleGroupSetActive filters (fromIntegral (fromEnum model.filter))
 Then, when the active index changes, we look up the filter at that index
 and set it as the new filter. When no toggle is active, the toggle group
 gives an invalid index. Then `lookup` gives `Nothing`, and the `forM_`
-does nothing.
+does nothing. As with the check button, the handler reads the toggle group
+from `?self`, and does not capture `filters`: we build a new toggle group on
+each render.
 
 ```haskell,name=src/Todo/View.hs
 on filters (PropertyNotify #active) $ \_ -> do
-  index <- Adw.toggleGroupGetActive filters
+  index <- Adw.toggleGroupGetActive ?self
   forM_ (lookup index (zip [0 ..] allFilters)) $ \newFilter ->
     dispatch (SetFilter newFilter)
 ```

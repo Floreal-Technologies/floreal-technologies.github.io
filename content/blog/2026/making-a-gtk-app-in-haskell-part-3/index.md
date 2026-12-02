@@ -14,7 +14,8 @@ In [Part 2] we added more features to mark a task as done, delete it,
 and filter the list on the tasks' status
 
 We will now address some deficiencies that negatively impact the user experience
-of the application, such as focus behaviour.
+of the application: the focus and the scroll position are lost on each change.
+Then we will use the new structure to add a "toggle all" button.
 <!-- more -->
 
 ---
@@ -76,7 +77,7 @@ One possible solution is to split our `view` function into three parts:
   <dd>Handlers are attached to the widgets</dd>
 
   <dt><b>Render</b></dt>
-  <dd>Build the new model from the old, with only changed widgets being redrawn</dd>
+  <dd>Widgets are changed to match the new model. Only what differs from the old model is set</dd>
 </dl>
 
 Once we start separating the concerns of building widgets, plugging the signals and performing rendering, the flow of data becomes clearer.
@@ -99,7 +100,7 @@ We are then going to strip the existing `view` function of
 everything related to handlers. It will only build the above
 widgets, and become our `build` function:
 
-```diff
+```diff,name=src/Todo/View.hs
 -view
 -  :: (Message -> IO ())
 -  -> Model
@@ -121,7 +122,7 @@ widgets, and become our `build` function:
  
    content <-
      new
-@@ -46,7 +52,7 @@ view dispatch model = do
+ -- […]
        [ #child := clamp
        ]
  
@@ -130,20 +131,20 @@ widgets, and become our `build` function:
    footer <-
      new
        Gtk.Box
-@@ -59,12 +65,6 @@ view dispatch model = do
+ -- […]
    Gtk.boxAppend footer count
  
    filters <- filterGroup
 -  Adw.toggleGroupSetActive filters (fromIntegral (fromEnum model.filter))
 -  on filters (PropertyNotify #active) $ \_ -> do
--    index <- Adw.toggleGroupGetActive filters
+-    index <- Adw.toggleGroupGetActive ?self
 -    forM_ (lookup index (zip [0 ..] allFilters)) $ \newFilter ->
 -      dispatch (SetFilter newFilter)
 -
    header <-
      new
        Adw.HeaderBar
-@@ -73,7 +73,52 @@ view dispatch model = do
+ -- […]
    toolbar <- new Adw.ToolbarView [#content := scrolled]
    Adw.toolbarViewAddTopBar toolbar header
    Adw.toolbarViewAddBottomBar toolbar footer
@@ -166,25 +167,31 @@ widgets, and become our `build` function:
 
 Our `connect` function will take a dispatching function, our widget record, and perform the signal handling that we have removed from above:
 
-```haskell
+```haskell,name=src/Todo/View.hs
 connect :: (Message -> IO ()) -> Widgets -> IO ()
 connect dispatch widgets = do
   on widgets.entry #entryActivated $ do
-    text <- Gtk.editableGetText widgets.entry
+    text <- Gtk.editableGetText ?self
     dispatch (Add text)
-    Gtk.editableSetText widgets.entry ""
+    Gtk.editableSetText ?self ""
 
   on widgets.filters (PropertyNotify #active) $ \_ -> do
-    index <- Adw.toggleGroupGetActive widgets.filters
-    for_ (lookup index (zip [0 ..] allFilters)) $ \newFilter ->
+    index <- Adw.toggleGroupGetActive ?self
+    forM_ (lookup index (zip [0 ..] allFilters)) $ \newFilter ->
       dispatch (SetFilter newFilter)
 
   pure ()
 ```
 
+As in [Part 2], the handlers read their widget from `?self`.
+
+The entry handler has one new line: it clears the entry after it sends `Add`.
+The entry is no longer built again on each render, so its text stays until
+we remove it. The user can now type the next task at once.
+
 ### Render
 
-```haskell
+```haskell,name=src/Todo/View.hs
 render
   :: (Message -> IO ())
   -> Widgets
@@ -202,7 +209,7 @@ render dispatch widgets previous model = do
   changed (.filter) $ \newFilter ->
     Adw.toggleGroupSetActive widgets.filters (fromIntegral (fromEnum newFilter))
 
-  -- Should the amount of tasks to do change, let's display its new value
+  -- Should the number of tasks change, let's display its new value
   changed (Map.size . (.todos)) $ \size ->
     Gtk.labelSetLabel widgets.count (Text.show size) 
 
@@ -212,6 +219,13 @@ render dispatch widgets previous model = do
     row <- todoRow dispatch todo
     Gtk.listBoxAppend widgets.todoList row
 ```
+
+On the first render, there is no previous model, so `changed` sets everything.
+
+`toggleGroupSetActive` emits `notify::active`, as a click on a toggle does,
+but only when the value changes. `render` changes the filter only after the
+toggle group sent `SetFilter`, so the toggle group already has that value,
+and GTK emits nothing. We will come back to this rule later.
 
 ---
 
@@ -237,14 +251,14 @@ Since we now build the window in the View, we do not have to do it here anymore:
 Then, the `step` helper, which you may recall from our previous installments, calls to `render` with the widgets, the old model and the new model:
 
 ```diff,name=src/Todo/Runtime.hs
- step :: Model.Message -> IO ()
- step message = do
-   oldModel <- readIORef ref
-   let newModel = Model.update message oldModel
-   writeIORef ref newModel
--  content <- View.view dispatch newModel
--  Adw.applicationWindowSetContent window (Just content)
-+  View.render dispatch widgets (Just oldModel) newModel
+      step :: Model.Message -> IO ()
+      step message = do
+        oldModel <- readIORef ref
+        let newModel = Model.update message oldModel
+        writeIORef ref newModel
+-       content <- View.view dispatch newModel
+-       Adw.applicationWindowSetContent window (Just content)
++       View.render dispatch widgets (Just oldModel) newModel
 ```
 
 And we conclude by connecting our widgets to the signal handlers, and proceeding with the actual rendering to widgets:
@@ -271,8 +285,7 @@ run :: Adw.Application -> IO ()
 run app = do
   ref <- newIORef Model.init
   widgets <- View.build app
-  let {- rec -}
-      dispatch :: Model.Message -> IO ()
+  let dispatch :: Model.Message -> IO ()
       dispatch message =
         void $ GLib.idleAdd GLib.PRIORITY_DEFAULT $ do
           step message
@@ -290,7 +303,10 @@ run app = do
   Gtk.windowPresent widgets.window
 ```
 
-And now our application's focus is not lost.
+And now the entry keeps the focus after we add a task.
+
+The rows are still built again on each render, so a click on a check still
+sends the list back to the top. We will fix that next.
 
 ---
 
@@ -306,7 +322,7 @@ This technique is not very different from virtual DOMs in the web frontend world
 ### Row
 
 Since user-defined types are cheap in Haskell, let's create our own record
-for a row. It holds the Adwaita `ActionRow` and the GTK check button:
+for a row. It holds the Adwaita [`ActionRow`] and the GTK [`CheckButton`]:
 
 ```haskell,name=src/Todo/View.hs
 data Row = Row
@@ -325,8 +341,10 @@ so it owns the rows too, in a `Map` from `TodoId` to `Row`:
 +  rowsRef <- newIORef Map.empty
 ```
 
-`render` takes the rows that are on the screen, and gives back the rows that
-are on the screen after the render:
+`step` gives the current rows to `render`, and keeps the rows that `render`
+gives back. It now writes the two references after the render. This order is
+safe: `dispatch` defers each message with `idleAdd`, so no other `step` can
+run during a render.
 
 ```diff,name=src/Todo/Runtime.hs
        step message = do
@@ -427,21 +445,21 @@ renderRows dispatch widgets rows previous model = do
   </dd>
 </dl>
 
-The filter only hides rows. <code>insertRow</code> and <code>refreshRow</code>
+The filter only hides rows. `insertRow` and `refreshRow`
 set the visibility, so that switching from "All" to "Active" and back does not
 rebuild anything.
 
 ### _A note on the focus_
 
 A row that leaves can hold focus. For instance, the user pressed Tab to its
-delete button, or clicked its check under the "Active" filter. GTK will not
-immediately drop the focus when the focused widget goes away.
-It moves the focus after the next paint, to the first parent that accepts it.
+delete button, or clicked its check under the "Active" filter. When the
+focused widget goes away, GTK does not move the focus at once. It moves the
+focus before the next paint, to the first visible parent that accepts it.
 
 For a hidden row, that parent is the list box, and the next Tab goes to the
-first row. For a removed row, the parent is already gone, and the focus goes to
-the first row at once. In both cases the user lands at the top of the list,
-which is a counter-productive behaviour.
+first row. A removed row has no parent any more. GTK then gives the focus to
+the first widget of the window that accepts it: the "All" filter, as in the
+first video. In both cases the user loses their place in the list.
 
 So the rows that leave give the focus away first, while they are still in the
 list box. `staying` holds the rows that are visible after this render, so the
@@ -476,8 +494,7 @@ Step by step:
    itself or on one of its buttons.
 2. `lookup` finds that row among the leaving rows, and gives its identifier.
 3. `Map.split` gives us the staying rows before and after it. The next one
-   wins, else the previous one. This is the same rule as the list box's own
-   arrow-key navigation.
+   wins, else the previous one.
 4. `widgetGrabFocus` gives the focus to that row. If no row stays, the entry
    takes the focus.
 
@@ -520,15 +537,19 @@ refreshRow previous model todo row = do
 ```
 
 This deserves a closer look: A live widget does not know who set its
-property. `checkButtonSetActive` emits `toggled` exactly as a click does, and
-our handler from [Part 2] sends `SetDoneStatus id done` back to the runtime.
-This echo is harmless, for two reasons:
+property. `checkButtonSetActive` emits `toggled` exactly as a click does,
+but only when the value changes. Our handler from [Part 2] then sends
+`SetDoneStatus id done` back to the runtime. There are two cases:
 
-- The message carries the value that the model already has (so`update`
-  changes nothing).
-- `refreshRow` sets the property only when the model changed. So the echo
-  happens only when the user clicked the check, and the model already
-  agrees with the widget.
+- The user clicked the check. The widget already has the new value, so
+  `refreshRow` sets the same value again. GTK sees no change, and emits
+  nothing.
+- The model changed for another reason, such as the toggle-all button
+  that we add below. `refreshRow` changes the check, and the check emits
+  `toggled`. This is an echo.
+
+The echo is harmless, because the message carries a value and not a change.
+Since it is the value that the model already has, `update` changes nothing.
 
 Keep this echo in mind. It is harmless here, but it decides the shape of a
 widget later in this post.
@@ -558,9 +579,9 @@ Finally, `todoRow` returns a `Row` instead of a bare `ActionRow`:
 +  pure Row {actionRow, check}
 ```
 
-The handlers capture the todo's `id`, a plain value, and read the button from
-`?self`. The reason is the same as in [Part 2]: a handler that captures
-`check` keeps the button alive after its row is deleted.
+As in [Part 2], the handlers capture only the todo's `id` and read the button
+from `?self`. This matters more now, because rows are deleted while the window
+stays open.
 
 With this, a click on a check changes one property of one widget. The list
 keeps its scroll position, and the focus stays near the row that left.
@@ -578,7 +599,7 @@ The model side is small. A predicate, a message, and a case in `update`:
 +-- | True when there is at least one todo and all todos are done.
 +allDone :: Model -> Bool
 +allDone model =
-+  not (Map.null model.todos) && all (\todo -> todo.done) model.todos
++  not (Map.null model.todos) && all (.done) model.todos
 ```
 
 ```diff,name=src/Todo/Model.hs
@@ -599,25 +620,25 @@ The model side is small. A predicate, a message, and a case in `update`:
 +    in model {todos = Map.map (\todo -> todo {done = value}) model.todos}
 ```
 
-### A button, not a check button
+### Picking which type of button
 
-The obvious widget is a check button: checked when all tasks are done, with
-a message `SetAllDone Bool`. Let's follow that idea to its end.
+The obvious widget is a Check Button: checked when all tasks are done, with
+a message `SetAllDone Bool`. Let's follow that idea to its end
 
 All tasks are done, so the toggle-all check is checked. The user clears the
-check of one task. `render` runs, `allDone` is now `False`, and `render`
-clears the toggle-all check. That is a set property on a live widget. As we
-saw with `refreshRow`, it emits `toggled` exactly as a click does. The
-handler sends `SetAllDone False`. Every task becomes not done.
+check of one task, so `step` calls `render`, `allDone` is now `False`,
+and `render` clears the toggle-all check. As we saw with `refreshRow`, it emits
+`toggled` exactly as a click does. The handler sends `SetAllDone False`. Every
+task becomes not done.
 
-The two rules that made the echo harmless earlier do not help here. The
-message does not carry a value that the model already has: the model has
-one task not done, the message says all. And `render` did change the widget,
-so "set only what changed" does not skip it.
+What made the echo harmless earlier does not help here. The message does not
+carry a value that the model already has: the model has one task not done,
+the message says all. And `render` did change the value of the widget, so
+GTK emits the signal.
 
 A plain button has no state that `render` sets. Code never emits `clicked`,
 so the handler only ever reports a user action, and a relative message is
-safe. So, a button:
+safe. A button it is then:
 
 ```diff,name=src/Todo/View.hs
  data Widgets = Widgets
@@ -630,7 +651,7 @@ safe. So, a button:
    }
 ```
 
-`build` creates it and puts it in the prefix of the entry row, where it
+The `build` function creates it and puts it in the prefix of the entry row, where it
 reads as "act on the list":
 
 ```diff,name=src/Todo/View.hs
@@ -656,7 +677,7 @@ reads as "act on the list":
 `connect` attaches the handler, once:
 
 ```diff,name=src/Todo/View.hs
-     Gtk.editableSetText widgets.entry ""
+     Gtk.editableSetText ?self ""
 +  on widgets.toggleAll #clicked (dispatch ToggleAll)
    on widgets.filters (PropertyNotify #active) $ \_ -> do
 ```
@@ -690,4 +711,5 @@ toggle-all.
 
 [Part 1]: /blog/2026/making-a-gtk-app-in-haskell-part-1/
 [Part 2]: /blog/2026/making-a-gtk-app-in-haskell-part-2/
-
+[`ActionRow`]: https://gnome.pages.gitlab.gnome.org/libadwaita/doc/1.10/class.ActionRow.html
+[`CheckButton`]: https://docs.gtk.org/gtk4/class.CheckButton.html
